@@ -1,5 +1,5 @@
 // daw_addon.js — ملحق احترافي لـ audio_studio_pro_full.html
-// الإصدار 2: بدون لاق، موجة صوتية، مؤشر تشغيل، قص ذكي، اختصارات، سحب وإفلات.
+// الإصدار 2.2: بدون لاق، موجة صوتية، سحب مؤشر، قص ذكي، اختصارات، سحب وإفلات.
 (() => {
   'use strict';
 
@@ -20,26 +20,29 @@
   let dryGain = null;
   let wetGain = null;
   let playing = false;
+  let scrubbing = false;
   let startCtxTime = 0;
   let startOffset = 0;
   let rafId = 0;
   let lastBlobUrl = null;
+  let resizeTimer = 0;
 
   // ---------- أدوات ----------
-  function ensureCtx() {
+  async function ensureCtx() {
     if (!ctx && AudioCtx) {
       ctx = window.__dawSharedCtx || new AudioCtx();
       window.__dawSharedCtx = ctx; // مشاركة سياق واحد لتخفيف الحمل
     }
-    if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {});
+    if (ctx && ctx.state === 'suspended') {
+      try { await ctx.resume(); } catch (_) {}
+    }
     return ctx;
   }
 
   function setStatus(msg) {
     const el = byId('addonStatus');
     if (el) el.textContent = msg;
-    const main = byId('statusBar');
-    if (main) main.textContent = msg;
+    window.dispatchEvent(new CustomEvent('daw:status', { detail: { message: msg, source: 'daw_addon' } }));
   }
 
   function fmt(sec) {
@@ -55,7 +58,7 @@
 
   function currentPos() {
     if (!buffer) return 0;
-    if (!playing) return startOffset;
+    if (!playing || scrubbing || !ctx) return startOffset;
     const p = startOffset + (ctx.currentTime - startCtxTime) * rate();
     return Math.min(buffer.duration, p);
   }
@@ -65,19 +68,22 @@
     if (byId('dawAddonBar')) return;
     const host = byId('proExpansionCard') || document.querySelector('.app') || document.body;
 
-    const style = document.createElement('style');
-    style.textContent = `
-      #dawAddonBar{margin-top:12px}
-      #dawAddonBar .row{margin-bottom:8px}
-      #addonWaveWrap{position:relative;width:100%;height:110px;border:1px solid var(--border,#27344f);
-        border-radius:12px;background:var(--ruler-bg,#0e1420);overflow:hidden;direction:ltr;touch-action:none;cursor:pointer}
-      #addonWave{position:absolute;inset:0;width:100%;height:100%}
-      #addonHead{position:absolute;top:0;bottom:0;left:0;width:2px;background:#f43f5e;pointer-events:none;will-change:transform}
-      .addonReg{position:absolute;top:0;bottom:0;background:var(--ai-bg,rgba(245,158,11,.25));pointer-events:none}
-      #addonDrop.drag{outline:2px dashed var(--accent,#38bdf8)}
-      #dawAddonBar input[type=range]{min-width:110px}
-    `;
-    document.head.appendChild(style);
+    if (!byId('dawAddonStyle')) {
+      const style = document.createElement('style');
+      style.id = 'dawAddonStyle';
+      style.textContent = `
+        #dawAddonBar{margin-top:12px}
+        #dawAddonBar .row{margin-bottom:8px}
+        #addonWaveWrap{position:relative;width:100%;height:110px;border:1px solid var(--border,#27344f);
+          border-radius:12px;background:var(--ruler-bg,#0e1420);overflow:hidden;direction:ltr;touch-action:none;cursor:pointer}
+        #addonWave{position:absolute;inset:0;width:100%;height:100%}
+        #addonHead{position:absolute;top:0;bottom:0;left:0;width:2px;background:#f43f5e;pointer-events:none;will-change:transform}
+        .addonReg{position:absolute;top:0;bottom:0;background:var(--ai-bg,rgba(245,158,11,.25));pointer-events:none}
+        #addonDrop.drag{outline:2px dashed var(--accent,#38bdf8)}
+        #dawAddonBar input[type=range]{min-width:110px}
+      `;
+      document.head.appendChild(style);
+    }
 
     const bar = document.createElement('div');
     bar.id = 'dawAddonBar';
@@ -146,7 +152,6 @@
       let mn = 1, mx = -1;
       const s = x * per;
       const e = Math.min(ch.length, s + per);
-      // أخذ عينات بخطوة لتسريع الحساب على الملفات الطويلة
       const step = Math.max(1, Math.floor((e - s) / 64));
       for (let i = s; i < e; i += step) {
         const v = ch[i];
@@ -215,7 +220,7 @@
 
   function loop() {
     updateHead();
-    if (playing) rafId = requestAnimationFrame(loop);
+    if (playing && !scrubbing) rafId = requestAnimationFrame(loop);
   }
 
   // ---------- التشغيل ----------
@@ -237,38 +242,39 @@
     wetGain.gain.value = s * 0.65;
   }
 
-  function play(from) {
-    if (!ensureCtx() || !buffer) return;
+  async function play(from) {
+    const c = await ensureCtx();
+    if (!c || !buffer) return;
     killSource();
     cancelAnimationFrame(rafId);
 
-    if (typeof from === 'number') startOffset = from;
+    if (typeof from === 'number') startOffset = Math.max(0, Math.min(buffer.duration, from));
     if (startOffset >= buffer.duration - 0.05) startOffset = 0;
 
-    const src = ctx.createBufferSource();
+    const src = c.createBufferSource();
     src.buffer = buffer;
     src.playbackRate.value = rate();
 
-    const filter = ctx.createBiquadFilter();
+    const filter = c.createBiquadFilter();
     filter.type = 'bandpass';
     filter.frequency.value = 1100;
     filter.Q.value = 1.4;
 
-    dryGain = ctx.createGain();
-    wetGain = ctx.createGain();
-    src.connect(dryGain).connect(ctx.destination);
-    src.connect(filter).connect(wetGain).connect(ctx.destination);
+    dryGain = c.createGain();
+    wetGain = c.createGain();
+    src.connect(dryGain).connect(c.destination);
+    src.connect(filter).connect(wetGain).connect(c.destination);
     applyScrubGains();
 
     src.onended = () => {
-      if (source !== src) return;
+      if (source !== src || scrubbing) return;
       playing = false;
       startOffset = 0;
       updateHead();
     };
     src.start(0, startOffset);
     source = src;
-    startCtxTime = ctx.currentTime;
+    startCtxTime = c.currentTime;
     playing = true;
     loop();
   }
@@ -288,11 +294,13 @@
   }
 
   // ---------- التحرير ----------
-  function pushHistory() {
-    if (!buffer || !ctx) return;
-    const copy = ctx.createBuffer(buffer.numberOfChannels, buffer.length, buffer.sampleRate);
-    for (let c = 0; c < buffer.numberOfChannels; c++) {
-      copy.getChannelData(c).set(buffer.getChannelData(c));
+  async function pushHistory() {
+    if (!buffer) return;
+    const c = await ensureCtx();
+    if (!c) return;
+    const copy = c.createBuffer(buffer.numberOfChannels, buffer.length, buffer.sampleRate);
+    for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+      copy.getChannelData(ch).set(buffer.getChannelData(ch));
     }
     history.push(copy);
     if (history.length > MAX_HISTORY) history.shift();
@@ -316,7 +324,7 @@
     const db = parseFloat(byId('addonSilRange')?.value || -42);
     const thresh = Math.pow(10, db / 20);
     const minLen = 0.35;
-    const pad = 0.06; // هامش أمان حتى لا يُقصّ طرف الكلام
+    const pad = 0.06;
     const nCh = buffer.numberOfChannels;
     const chans = [];
     for (let c = 0; c < nCh; c++) chans.push(buffer.getChannelData(c));
@@ -342,7 +350,7 @@
         start = null;
       }
     }
-    if (start !== null) found.push([start, len / sr]); // إغلاق آخر منطقة
+    if (start !== null) found.push([start, len / sr]);
 
     regions = found
       .filter(([s, e]) => e - s >= minLen)
@@ -356,13 +364,14 @@
       : 'لم يتم رصد صمت. جرّب رفع عتبة الصمت.');
   }
 
-  function cutRegions() {
+  async function cutRegions() {
     if (!buffer || !regions.length) return;
+    const c = await ensureCtx();
+    if (!c) return;
     const sr = buffer.sampleRate;
     const nCh = buffer.numberOfChannels;
     const len = buffer.length;
 
-    // دمج وترتيب المناطق ثم استخراج نطاقات الاحتفاظ
     const sorted = regions.map(([s, e]) => [Math.max(0, Math.floor(s * sr)), Math.min(len, Math.floor(e * sr))])
       .sort((a, b) => a[0] - b[0]);
     const keep = [];
@@ -376,20 +385,19 @@
     const total = keep.reduce((a, [s, e]) => a + (e - s), 0);
     if (total < sr * 0.05) { setStatus('النتيجة قصيرة جداً، تم الإلغاء.'); return; }
 
-    pushHistory();
-    const out = ctx.createBuffer(nCh, total, sr);
+    await pushHistory();
+    const out = c.createBuffer(nCh, total, sr);
     const fadeMs = parseFloat(byId('addonFadeRange')?.value || 20);
     const fadeBase = Math.floor((fadeMs / 1000) * sr);
 
-    for (let c = 0; c < nCh; c++) {
-      const src = buffer.getChannelData(c);
-      const dst = out.getChannelData(c);
+    for (let ch = 0; ch < nCh; ch++) {
+      const src = buffer.getChannelData(ch);
+      const dst = out.getChannelData(ch);
       let pos = 0;
       keep.forEach(([s, e], idx) => {
         dst.set(src.subarray(s, e), pos);
         const segLen = e - s;
         const f = Math.min(fadeBase, Math.floor(segLen / 2));
-        // تنعيم عند كل نقطة وصل (يمنع طرقعة القص)
         if (idx > 0) for (let i = 0; i < f; i++) dst[pos + i] *= i / f;
         if (idx < keep.length - 1) for (let i = 0; i < f; i++) dst[pos + segLen - 1 - i] *= i / f;
         pos += segLen;
@@ -399,15 +407,18 @@
     setStatus(`تم حذف الصمت. المدة الجديدة ${fmt(out.duration)}.`);
   }
 
-  function normalize() {
+  async function normalize() {
     if (!buffer) return;
     let peak = 0;
     for (let c = 0; c < buffer.numberOfChannels; c++) {
       const d = buffer.getChannelData(c);
-      for (let i = 0; i < d.length; i++) { const a = Math.abs(d[i]); if (a > peak) peak = a; }
+      for (let i = 0; i < d.length; i += 2) {
+        const a = Math.abs(d[i]);
+        if (a > peak) peak = a;
+      }
     }
     if (peak < 0.0001) { setStatus('الصوت صامت تقريباً.'); return; }
-    pushHistory();
+    await pushHistory();
     const gain = 0.95 / peak;
     for (let c = 0; c < buffer.numberOfChannels; c++) {
       const d = buffer.getChannelData(c);
@@ -455,7 +466,7 @@
       }
     }
 
-    if (lastBlobUrl) URL.revokeObjectURL(lastBlobUrl); // تحرير الذاكرة
+    if (lastBlobUrl) URL.revokeObjectURL(lastBlobUrl);
     lastBlobUrl = URL.createObjectURL(new Blob([wav], { type: 'audio/wav' }));
     byId('addonDlAudio').src = lastBlobUrl;
     byId('addonDlLink').href = lastBlobUrl;
@@ -465,21 +476,24 @@
 
   // ---------- التحميل ----------
   async function loadFile(f) {
-    if (!f || !ensureCtx()) return;
+    if (!f) return;
+    const c = await ensureCtx();
+    if (!c) return;
     setStatus('جاري قراءة الملف...');
     try {
-      const buf = await ctx.decodeAudioData(await f.arrayBuffer());
+      const buf = await c.decodeAudioData(await f.arrayBuffer());
       setBuffer(buf, false);
       setStatus(`تم تحميل: ${f.name} (${fmt(buf.duration)})`);
-    } catch (err) {
+    } catch (_) {
       setStatus('تعذّر قراءة الملف. تأكد أنه ملف صوتي سليم.');
     }
   }
 
-  function loadDemo() {
-    if (!ensureCtx()) return;
+  async function loadDemo() {
+    const c = await ensureCtx();
+    if (!c) return;
     const sr = 44100;
-    const b = ctx.createBuffer(1, sr * 4, sr);
+    const b = c.createBuffer(1, sr * 4, sr);
     const d = b.getChannelData(0);
     for (let i = 0; i < d.length; i++) {
       const t = i / sr;
@@ -492,7 +506,11 @@
 
   // ---------- الأحداث ----------
   function bind() {
-    byId('addonFileInput')?.addEventListener('change', (e) => loadFile(e.target.files?.[0]));
+    byId('addonFileInput')?.addEventListener('change', (e) => {
+      const f = e.target.files?.[0];
+      if (f) loadFile(f);
+      e.target.value = '';
+    });
     byId('addonDemoBtn')?.addEventListener('click', loadDemo);
     byId('addonPlayBtn')?.addEventListener('click', togglePlay);
     byId('addonStopBtn')?.addEventListener('click', () => pause(true));
@@ -507,7 +525,6 @@
       setStatus('تم إرسال المقطع إلى الاستوديو الرئيسي.');
     });
 
-    // سحب وإفلات
     const drop = byId('addonDrop');
     ['dragenter', 'dragover'].forEach((ev) => drop?.addEventListener(ev, (e) => {
       e.preventDefault(); drop.classList.add('drag');
@@ -515,15 +532,43 @@
     ['dragleave', 'drop'].forEach((ev) => drop?.addEventListener(ev, (e) => {
       e.preventDefault(); drop.classList.remove('drag');
     }));
-    drop?.addEventListener('drop', (e) => loadFile(e.dataTransfer?.files?.[0]));
-
-    // النقر على الموجة للانتقال
-    byId('addonWaveWrap')?.addEventListener('pointerdown', (e) => {
-      if (!buffer) return;
-      const r = e.currentTarget.getBoundingClientRect();
-      const pos = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * buffer.duration;
-      if (playing) play(pos); else { startOffset = pos; updateHead(); }
+    drop?.addEventListener('drop', (e) => {
+      const f = e.dataTransfer?.files?.[0];
+      if (f) loadFile(f);
     });
+
+    const wrap = byId('addonWaveWrap');
+    if (wrap) {
+      const seekFromEvent = (e) => {
+        if (!buffer) return;
+        const r = wrap.getBoundingClientRect();
+        const ratio = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
+        startOffset = ratio * buffer.duration;
+        updateHead();
+      };
+
+      wrap.addEventListener('pointerdown', (e) => {
+        if (!buffer) return;
+        scrubbing = true;
+        cancelAnimationFrame(rafId);
+        try { wrap.setPointerCapture(e.pointerId); } catch (_) {}
+        seekFromEvent(e);
+      });
+
+      wrap.addEventListener('pointermove', (e) => {
+        if (!scrubbing || !buffer) return;
+        seekFromEvent(e);
+      });
+
+      const finishScrub = (e) => {
+        if (!scrubbing) return;
+        scrubbing = false;
+        try { wrap.releasePointerCapture(e.pointerId); } catch (_) {}
+        if (playing) play(startOffset);
+      };
+      wrap.addEventListener('pointerup', finishScrub);
+      wrap.addEventListener('pointercancel', finishScrub);
+    }
 
     byId('addonFadeRange')?.addEventListener('input', (e) => {
       byId('addonFadeVal').textContent = `${e.target.value} ms`;
@@ -534,8 +579,7 @@
     byId('addonPitchRange')?.addEventListener('input', (e) => {
       const n = parseFloat(e.target.value || 0);
       byId('addonPitchVal').textContent = `${n.toFixed(1)} st`;
-      if (playing && source) {
-        // تثبيت الموضع الحالي قبل تغيير السرعة حتى لا يختل المؤشر
+      if (playing && source && ctx) {
         startOffset = currentPos();
         startCtxTime = ctx.currentTime;
         source.playbackRate.value = Math.pow(2, n / 12);
@@ -546,9 +590,55 @@
       applyScrubGains();
     });
 
-    // اختصارات لوحة المفاتيح (لا تعمل أثناء الكتابة في الحقول)
     document.addEventListener('keydown', (e) => {
-      const tag = (e.target.tagName || '').toLowerCase();
-      if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+      const tag = (e.target?.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target?.isContentEditable) return;
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        if (history.length) {
+          e.preventDefault();
+          undo();
+        }
+        return;
+      }
+
       if (!buffer) return;
-      if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
+      if (e.code === 'Space') {
+        e.preventDefault();
+        togglePlay();
+      }
+    });
+
+    window.addEventListener('resize', () => {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        peaks = null;
+        drawWave();
+        updateHead();
+      }, 120);
+    });
+
+    window.addEventListener('pagehide', () => {
+      clearTimeout(resizeTimer);
+      pause(false);
+    });
+  }
+
+  function init() {
+    mount();
+    bind();
+    syncButtons();
+    updateHead();
+    window.__dawAddon = {
+      redraw: () => { peaks = null; drawWave(); updateHead(); },
+      getBuffer: () => buffer,
+      setBuffer: (buf) => setBuffer(buf, false)
+    };
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init, { once: true });
+  } else {
+    init();
+  }
+})();
